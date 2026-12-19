@@ -211,7 +211,10 @@ func (st *ServerType) consolidateAddrMappings(addrToProtocolToServerBlocks map[s
 		sort.Strings(prots)
 
 		for _, prot := range prots {
-			serverBlocks := protocolToServerBlocks[prot]
+			serverBlocks, ok := protocolToServerBlocks[prot]
+			if !ok {
+				continue
+			}
 
 			// now find other addresses that map to identical
 			// server blocks and add them to our map of listener
@@ -338,11 +341,15 @@ func (st *ServerType) listenersForServerBlockAddress(sblock serverBlock, addr Ad
 			if err != nil {
 				return nil, fmt.Errorf("parsing network address: %v", err)
 			}
-			if _, ok := listeners[addr.String()]; !ok {
-				listeners[networkAddr.String()] = map[string]struct{}{}
+			networkAddrStr := networkAddr.String()
+			if _, ok := listeners[networkAddrStr]; !ok {
+				listeners[networkAddrStr] = map[string]struct{}{}
+			}
+			if len(lnCfgVal.protocols) == 0 {
+				listeners[networkAddrStr][""] = struct{}{}
 			}
 			for _, protocol := range lnCfgVal.protocols {
-				listeners[networkAddr.String()][protocol] = struct{}{}
+				listeners[networkAddrStr][protocol] = struct{}{}
 			}
 		}
 	}

@@ -82,11 +82,6 @@ https://localhost {
 					]
 				},
 				"srv1": {
-					"automatic_https": {
-						"disable_redirects": true
-					}
-				},
-				"srv2": {
 					"listen": [
 						"fd/{env.CADDY_HTTP_FD}"
 					],

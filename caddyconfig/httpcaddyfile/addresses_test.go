@@ -1,8 +1,12 @@
 package httpcaddyfile
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 func TestSystemdListenPlaceholderSurvivesAdaptation(t *testing.T) {
@@ -16,6 +20,214 @@ func TestSystemdListenPlaceholderSurvivesAdaptation(t *testing.T) {
 	}`)
 	if !strings.Contains(adapted, `"listen":["fd/{systemd.listen.web}"]`) {
 		t.Fatalf("adapted listener lost systemd placeholder: %s", adapted)
+	}
+}
+
+func TestBindMultiProtocolConsolidation(t *testing.T) {
+	type expectedServer struct {
+		listen          []string
+		listenProtocols [][]string
+	}
+
+	for _, tc := range []struct {
+		name        string
+		caddyfile   string
+		wantServers map[string]expectedServer
+	}{
+		{
+			name: "single bind with multiple protocols emits one server",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1 {
+					protocols h1 h2
+				}
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"h1", "h2"}},
+				},
+			},
+		},
+		{
+			name: "repeated bind on same address accumulates protocols",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1 {
+					protocols h1
+				}
+				bind 127.0.0.1 {
+					protocols h2
+				}
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"h1", "h2"}},
+				},
+			},
+		},
+		{
+			name: "repeated bind deduplicates overlapping protocols",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1 {
+					protocols h2 h1
+				}
+				bind 127.0.0.1 {
+					protocols h3 h2
+				}
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"h1", "h2", "h3"}},
+				},
+			},
+		},
+		{
+			name: "mixed explicit then implicit bind combines explicit and default protocols",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1 {
+					protocols h1
+				}
+				bind 127.0.0.1
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"", "h1"}},
+				},
+			},
+		},
+		{
+			name: "mixed implicit then explicit bind combines explicit and default protocols",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1
+				bind 127.0.0.1 {
+					protocols h1
+				}
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"", "h1"}},
+				},
+			},
+		},
+		{
+			name: "distinct addresses with different protocols consolidate into one server",
+			caddyfile: `{
+				auto_https disable_redirects
+			}
+			https://example.com {
+				bind 127.0.0.1 {
+					protocols h1 h2
+				}
+				bind [::1] {
+					protocols h3
+				}
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443", "[::1]:443"},
+					listenProtocols: [][]string{{"h1", "h2"}, {"h3"}},
+				},
+			},
+		},
+		{
+			name: "implicit protocols omit listen_protocols",
+			caddyfile: `{
+				auto_https off
+			}
+			example.com {
+				bind 127.0.0.1
+				respond ok
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: nil,
+				},
+			},
+		},
+		{
+			name: "distinct server blocks stay separate servers without phantom entries",
+			caddyfile: `{
+				auto_https disable_redirects
+			}
+			http://a.example.com {
+				bind 127.0.0.1 {
+					protocols h1
+				}
+				respond a
+			}
+			https://b.example.com {
+				bind 127.0.0.1 {
+					protocols h1 h2
+				}
+				respond b
+			}`,
+			wantServers: map[string]expectedServer{
+				"srv0": {
+					listen:          []string{"127.0.0.1:443"},
+					listenProtocols: [][]string{{"h1", "h2"}},
+				},
+				"srv1": {
+					listen:          []string{"127.0.0.1:80"},
+					listenProtocols: [][]string{{"h1"}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapted := adaptCaddyfile(t, tc.caddyfile)
+			var cfg struct {
+				Apps struct {
+					HTTP caddyhttp.App `json:"http"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal([]byte(adapted), &cfg); err != nil {
+				t.Fatalf("unmarshaling adapted config: %v", err)
+			}
+			if len(cfg.Apps.HTTP.Servers) != len(tc.wantServers) {
+				t.Fatalf("got %d servers (%v), want %d (%v)\nconfig: %s",
+					len(cfg.Apps.HTTP.Servers), cfg.Apps.HTTP.Servers, len(tc.wantServers), tc.wantServers, adapted)
+			}
+			for name, want := range tc.wantServers {
+				got, ok := cfg.Apps.HTTP.Servers[name]
+				if !ok {
+					t.Fatalf("missing expected server %q in %s", name, adapted)
+				}
+				if !reflect.DeepEqual(got.Listen, want.listen) {
+					t.Errorf("server %q listen = %v, want %v", name, got.Listen, want.listen)
+				}
+				if !reflect.DeepEqual(got.ListenProtocols, want.listenProtocols) {
+					t.Errorf("server %q listen_protocols = %v, want %v", name, got.ListenProtocols, want.listenProtocols)
+				}
+				if want.listenProtocols == nil && strings.Contains(adapted, `"listen_protocols"`) {
+					t.Errorf("expected listen_protocols to be omitted from adapted JSON, got: %s", adapted)
+				}
+			}
+		})
 	}
 }
 
